@@ -1,0 +1,36 @@
+{
+  "name": "@livx.cc/mcp-stripe",
+  "version": "0.1.0",
+  "description": "Stripe API MCP server — payments, subscriptions, invoices, payouts, and more",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "src",
+    "LICENSE",
+    ".env.example"
+  ],
+  "module": "./src/index.ts",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./mcp": "./src/mcp/cli.ts"
+  },
+  "bin": {
+    "mcp-stripe": "./src/mcp/cli.ts"
+  },
+  "scripts": {
+    "start": "bun run src/mcp/cli.ts --stdio",
+    "dev": "bun run src/mcp/cli.ts --stdio",
+    "http": "bun run src/mcp/cli.ts"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "edge.libx.js": "^0.3.4"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  }
+}
