@@ -1,4 +1,5 @@
-const BASE = 'https://api.stripe.com/v1';
+const BASE_V1 = 'https://api.stripe.com/v1';
+const BASE_V2 = 'https://api.stripe.com/v2';
 
 export class StripeApiError extends Error {
   constructor(
@@ -61,8 +62,8 @@ export async function stripeRequest<T>(
   params?: Record<string, unknown>,
 ): Promise<T> {
   const url = method === 'GET' && params
-    ? `${BASE}${path}?${encodeBody(params)}`
-    : `${BASE}${path}`;
+    ? `${BASE_V1}${path}?${encodeBody(params)}`
+    : `${BASE_V1}${path}`;
 
   const hasBody = method !== 'GET' && params && Object.keys(params).length > 0;
 
@@ -137,4 +138,85 @@ export async function collect<T>(gen: AsyncGenerator<T>): Promise<T[]> {
   const results: T[] = [];
   for await (const item of gen) results.push(item);
   return results;
+}
+
+/** POST to Stripe v2 API (JSON body, not form-encoded). */
+export async function stripeV2Request<T>(
+  secretKey: string,
+  path: string,
+  body: Record<string, unknown>,
+): Promise<T> {
+  const res = await fetch(`${BASE_V2}${path}`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${secretKey}`,
+      'Stripe-Version': '2025-04-30.basil',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+
+  const json = await res.json() as Record<string, unknown>;
+  if (!res.ok) {
+    const err = json.error as { type?: string; code?: string; message?: string } | undefined;
+    throw new StripeApiError(res.status, err?.code ?? err?.type ?? 'unknown', err?.message ?? `Stripe v2 API error ${res.status}`);
+  }
+  return json as T;
+}
+
+export type RevenueResult = {
+  period: { start: string; end: string };
+  products: Record<string, { name: string; count: number; revenue: number; amounts: number[] }>;
+  total: { count: number; revenue: number; aov: number };
+};
+
+/** Server-side: paginate all paid invoices in a date range, filter by products, return aggregated summary. */
+export async function aggregateRevenue(
+  secretKey: string,
+  opts: { created_gte: number; created_lte: number; products?: string[]; maxPages?: number },
+): Promise<RevenueResult> {
+  const productSet = opts.products ? new Set(opts.products) : null;
+  const byProduct: Record<string, { name: string; count: number; revenue: number; amounts: number[] }> = {};
+  let totalCount = 0;
+  let totalRevenue = 0;
+
+  for await (const inv of paginate<Record<string, unknown>>(secretKey, '/invoices', {
+    status: 'paid',
+    'created[gte]': opts.created_gte,
+    'created[lte]': opts.created_lte,
+  }, opts.maxPages ?? 100)) {
+    const amountPaid = (inv.amount_paid as number) ?? 0;
+    if (amountPaid <= 0) continue;
+
+    const lines = ((inv.lines as Record<string, unknown>)?.data as Record<string, unknown>[]) ?? [];
+    for (const line of lines) {
+      const pricing = line.pricing as Record<string, unknown> | undefined;
+      const details = pricing?.price_details as Record<string, unknown> | undefined;
+      const product = details?.product as string | undefined;
+      if (!product) continue;
+      if (productSet && !productSet.has(product)) continue;
+
+      const amt = amountPaid / 100;
+      if (!byProduct[product]) byProduct[product] = { name: product, count: 0, revenue: 0, amounts: [] };
+      byProduct[product].count++;
+      byProduct[product].revenue += amt;
+      byProduct[product].amounts.push(amt);
+      totalCount++;
+      totalRevenue += amt;
+      break;
+    }
+  }
+
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  for (const p of Object.values(byProduct)) p.revenue = round2(p.revenue);
+  totalRevenue = round2(totalRevenue);
+
+  return {
+    period: {
+      start: new Date(opts.created_gte * 1000).toISOString(),
+      end: new Date(opts.created_lte * 1000).toISOString(),
+    },
+    products: byProduct,
+    total: { count: totalCount, revenue: totalRevenue, aov: totalCount > 0 ? round2(totalRevenue / totalCount) : 0 },
+  };
 }

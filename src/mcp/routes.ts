@@ -2,7 +2,7 @@ import type { IRequest } from 'itty-router';
 import type { RouterWrapper } from 'edge.libx.js';
 import type { Config } from '../config.ts';
 import type { FileCache } from './file-cache.ts';
-import { stripeRequest, paginate, paginateSearch, collect, StripeApiError } from '../stripe-api.ts';
+import { stripeRequest, stripeV2Request, paginate, paginateSearch, collect, aggregateRevenue, StripeApiError } from '../stripe-api.ts';
 
 type Rec = Record<string, unknown>;
 type Handler = (req: IRequest) => Promise<unknown>;
@@ -42,6 +42,16 @@ function listParams(req: IRequest): Record<string, unknown> {
   if (startingAfter) p.starting_after = startingAfter;
   const created = q(req.query.created);
   if (created) p['created[gte]'] = created;
+  const createdLte = q(req.query.created_lte);
+  if (createdLte) p['created[lte]'] = createdLte;
+  const status = q(req.query.status);
+  if (status) p.status = status;
+  const customer = q(req.query.customer);
+  if (customer) p.customer = customer;
+  const price = q(req.query.price);
+  if (price) p.price = price;
+  const subscription = q(req.query.subscription);
+  if (subscription) p.subscription = subscription;
   const expand = q(req.query.expand);
   if (expand) Object.assign(p, expandParams(expand));
   return p;
@@ -52,8 +62,9 @@ export function registerRoutes(rw: RouterWrapper, cfg: Config, cache: FileCache)
 
   const list = async (path: string, tool: string, label: string, req: IRequest) => {
     const all = q(req.query.all) === 'true';
+    const maxPages = Number(q(req.query.max_pages)) || 50;
     if (all) {
-      const data = await collect(paginate<Rec>(key, path, listParams(req)));
+      const data = await collect(paginate<Rec>(key, path, listParams(req), maxPages));
       return cache.write(tool, label, data);
     }
     return cache.write(tool, label, await stripeRequest<Rec>(key, 'GET', path, listParams(req)));
@@ -69,8 +80,9 @@ export function registerRoutes(rw: RouterWrapper, cfg: Config, cache: FileCache)
     const query = q(req.query.query);
     if (!query) throw Object.assign(new Error('query parameter is required'), { status: 400 });
     const all = q(req.query.all) === 'true';
+    const maxPages = Number(q(req.query.max_pages)) || 50;
     if (all) {
-      const data = await collect(paginateSearch<Rec>(key, path, { query }));
+      const data = await collect(paginateSearch<Rec>(key, path, { query }, maxPages));
       return cache.write(tool, label, data);
     }
     return cache.write(tool, label, await stripeRequest<Rec>(key, 'GET', path, { query, limit: q(req.query.limit) || 100 }));
@@ -245,6 +257,38 @@ export function registerRoutes(rw: RouterWrapper, cfg: Config, cache: FileCache)
   rw.router.get('/application_fees', wrap(async (req: IRequest) => list('/application_fees', 'app_fees', 'list', req)));
 
   // ═══════════════════════════════════════════
+  //  TIER 5 — Helpers (server-side aggregation)
+  // ═══════════════════════════════════════════
+
+  // Revenue / AOV by product
+  rw.router.get('/helpers/revenue', wrap(async (req: IRequest) => {
+    const createdGte = Number(q(req.query.created_gte));
+    const createdLte = Number(q(req.query.created_lte));
+    if (!createdGte || !createdLte) throw Object.assign(new Error('created_gte and created_lte are required (Unix timestamps)'), { status: 400 });
+    const products = q(req.query.products) ? q(req.query.products).split(',').map(s => s.trim()) : undefined;
+    const maxPages = Number(q(req.query.max_pages)) || 100;
+    const result = await aggregateRevenue(key, { created_gte: createdGte, created_lte: createdLte, products, maxPages });
+    return cache.write('helpers', 'revenue', result);
+  }));
+
+  // Analytics API v2 — MRR/ARR metrics
+  rw.router.get('/helpers/analytics', wrap(async (req: IRequest) => {
+    const metrics = q(req.query.metrics, 'revenue.mrr').split(',').map(name => ({ name: name.trim() }));
+    const starts_at = q(req.query.starts_at);
+    const ends_at = q(req.query.ends_at);
+    if (!starts_at || !ends_at) throw Object.assign(new Error('starts_at and ends_at are required (ISO 8601)'), { status: 400 });
+    const body: Record<string, unknown> = { metrics, starts_at, ends_at };
+    const granularity = q(req.query.granularity);
+    if (granularity) body.granularity = granularity;
+    const currency = q(req.query.currency, 'usd');
+    if (currency) body.currency = currency;
+    const group_by = q(req.query.group_by);
+    if (group_by) body.group_by = group_by.split(',').map(s => s.trim());
+    const result = await stripeV2Request<Rec>(key, '/data/analytics/metric_query', body);
+    return cache.write('helpers', 'analytics', result);
+  }));
+
+  // ═══════════════════════════════════════════
   //  MCP Descriptions
   // ═══════════════════════════════════════════
 
@@ -292,7 +336,7 @@ export function registerRoutes(rw: RouterWrapper, cfg: Config, cache: FileCache)
   rw.describeMCP('/subscriptions/:id', 'POST', { description: 'Update a subscription (change plan, quantity, etc).' });
   rw.describeMCP('/subscriptions/:id', 'DELETE', { description: 'Cancel a subscription.', annotations: { destructiveHint: true } });
 
-  rw.describeMCP('/invoices', 'GET', { description: 'List invoices.', params: { limit: { description: 'Max results' }, all: { description: 'Auto-paginate' } }, annotations: { readOnlyHint: true } });
+  rw.describeMCP('/invoices', 'GET', { description: 'List invoices. Supports status, customer, subscription, created/created_lte filters, expand, and all=true for auto-pagination.', params: { limit: { description: 'Max results per page (1-100)' }, status: { description: 'Filter by status: draft, open, paid, uncollectible, void' }, customer: { description: 'Filter by customer ID' }, subscription: { description: 'Filter by subscription ID' }, created: { description: 'Only invoices created after this Unix timestamp' }, created_lte: { description: 'Only invoices created before this Unix timestamp' }, expand: { description: 'Comma-separated fields to expand (e.g. data.lines.data.price.product)' }, all: { description: 'Set true to auto-paginate all results' }, max_pages: { description: 'Max pages when all=true (default 50)' } }, annotations: { readOnlyHint: true } });
   rw.describeMCP('/invoices/search', 'GET', { description: 'Search invoices. Example: customer:"cus_xxx".', params: { query: { description: 'Search query (required)' } }, annotations: { readOnlyHint: true } });
   rw.describeMCP('/invoices/:id', 'GET', { description: 'Retrieve an invoice.', annotations: { readOnlyHint: true } });
   rw.describeMCP('/invoices', 'POST', { description: 'Create a draft invoice. Body: { customer, collection_method }' });
@@ -375,4 +419,28 @@ export function registerRoutes(rw: RouterWrapper, cfg: Config, cache: FileCache)
   rw.describeMCP('/transfers', 'POST', { description: 'Create a transfer. Body: { amount, currency, destination }' });
 
   rw.describeMCP('/application_fees', 'GET', { description: 'List application fees from connected accounts.', annotations: { readOnlyHint: true } });
+
+  // Tier 5 — Helpers
+  rw.describeMCP('/helpers/revenue', 'GET', {
+    description: 'Server-side revenue aggregation. Paginates all paid invoices in a date range, filters by product IDs, returns count/revenue/AOV per product. One MCP call replaces dozens of paginated invoice fetches.',
+    params: {
+      created_gte: { description: 'Start of range (Unix timestamp, required)' },
+      created_lte: { description: 'End of range (Unix timestamp, required)' },
+      products: { description: 'Comma-separated product IDs to filter (optional — omit for all products)' },
+      max_pages: { description: 'Max pages to paginate (default 100 = 10,000 invoices)' },
+    },
+    annotations: { readOnlyHint: true },
+  });
+  rw.describeMCP('/helpers/analytics', 'GET', {
+    description: '⚠️ Preview — Stripe Analytics API v2 (may not be available on all accounts). Query MRR/ARR metrics with server-side aggregation and grouping. Returns time-series data grouped by product/price/customer. One call, no pagination.',
+    params: {
+      metrics: { description: 'Comma-separated metric names (default: revenue.mrr). Options: revenue.mrr, revenue.arr' },
+      starts_at: { description: 'Start date (ISO 8601, required). Example: 2026-04-22T00:00:00Z' },
+      ends_at: { description: 'End date (ISO 8601, required). Example: 2026-05-13T00:00:00Z' },
+      granularity: { description: 'day, week, month, or year' },
+      currency: { description: 'Currency code (default: usd)' },
+      group_by: { description: 'Comma-separated dimensions to group by. Options: product, price, customer, subscription' },
+    },
+    annotations: { readOnlyHint: true },
+  });
 }

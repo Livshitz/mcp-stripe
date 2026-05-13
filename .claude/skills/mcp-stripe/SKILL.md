@@ -8,10 +8,15 @@ Set `STRIPE_ALLOW_WRITES=true` to enable mutations (create, update, delete).
 All responses cached to `.mcp-stripe/cache/`. Tool returns `{ file, type, count, sizeBytes, preview }`.
 Use `Read` on the `file` path for full JSON data.
 
+## Date Filtering
+Most list endpoints accept `created` (gte) and `created_lte` (lte) as Unix timestamps.
+**Always pass both** to bound the range — omitting `created_lte` with `all=true` will paginate the entire history and may hang on large accounts.
+
 ## Pagination
 - Default: returns first page (up to 100 items)
 - Pass `all=true` to auto-paginate all pages (up to 1000 items)
 - Manual: use `starting_after` with the last object ID
+- ⚠️ `all=true` without a bounded date range can time out on accounts with many objects
 
 ## Expanding Objects
 Pass `expand=customer,invoice` to expand nested objects inline.
@@ -73,11 +78,38 @@ Search endpoints accept Stripe query syntax:
 | `/transfers` | GET/POST | Transfers to connected accounts |
 | `/application_fees` | GET | Platform fees collected |
 
+## Invoice Line Items (2025+ API)
+Product ID is at `lines.data[].pricing.price_details.product` (not `price.product`).
+The `parent.subscription_item_details` contains subscription/item IDs.
+
+## Search Limitations
+Invoice search (`/invoices/search`) does NOT support filtering by `product`. To find invoices for specific products: list with date bounds → filter client-side by `pricing.price_details.product`.
+
+## Helpers (Server-Side Aggregation)
+
+### `/helpers/revenue` — Revenue / AOV by Product
+One call does all pagination + filtering + aggregation server-side:
+```
+created_gte=1776816000&created_lte=1778716799&products=prod_A,prod_B
+```
+Returns: `{ period, products: { prod_A: { count, revenue, amounts } }, total: { count, revenue, aov } }`
+
+### `/helpers/analytics` — Stripe Analytics API v2
+MRR/ARR metrics with grouping, no pagination:
+```
+metrics=revenue.mrr&starts_at=2026-04-22T00:00:00Z&ends_at=2026-05-13T00:00:00Z&granularity=day&group_by=product
+```
+Returns time-series data grouped by dimension. Monetary values in minor units (cents).
+
+**Prefer helpers over raw endpoints for reporting/analytics tasks.**
+
 ## Common Flows
 
-1. **Customer lifecycle**: List customers → get details → view subscriptions → check invoices
-2. **Revenue analysis**: Balance transactions (all=true) → filter by type → fee breakdown
-3. **Subscription management**: Search subscriptions → update plan/quantity → check upcoming invoice
-4. **Dispute handling**: List disputes → get evidence details → submit evidence → close
-5. **Payout reconciliation**: List payouts → get payout details → list balance transactions for payout
-6. **Checkout flow**: Create product → create price → create checkout session or payment link
+1. **Product revenue / AOV**: Use `/helpers/revenue` with product IDs and date range — one call
+2. **MRR trends by product**: Use `/helpers/analytics` with `group_by=product`
+3. **Customer lifecycle**: List customers → get details → view subscriptions → check invoices
+4. **Revenue analysis**: Balance transactions (all=true, created+created_lte) → filter by type → fee breakdown
+5. **Subscription management**: Search subscriptions → update plan/quantity → check upcoming invoice
+6. **Dispute handling**: List disputes → get evidence details → submit evidence → close
+7. **Payout reconciliation**: List payouts → get payout details → list balance transactions for payout
+8. **Checkout flow**: Create product → create price → create checkout session or payment link
