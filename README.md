@@ -1,0 +1,57 @@
+# mcp-stripe
+
+MCP server for the Stripe API — payments, subscriptions, invoices, customers, products, payouts, and more.
+
+## Usage
+
+```bash
+bun run src/mcp/cli.ts --stdio     # stdio mode (for MCP integration)
+bun run src/mcp/cli.ts --port 3845 # HTTP mode
+```
+
+## Env Vars
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `STRIPE_SECRET_KEY` | Yes | Stripe secret key (`sk_test_...` or `sk_live_...`) |
+| `STRIPE_ALLOW_WRITES` | No | Set `true` to enable mutations (default: read-only) |
+| `STRIPE_API_VERSION` | No | API version override |
+| `MCP_CACHE_DIR` | No | Cache directory (default: `.mcp-stripe/cache`) |
+
+## Tools
+
+All list endpoints support `all=true` for auto-pagination and `expand` for nested object expansion.
+
+**Read (always available):**
+- Customers: list, get, search
+- Products: list, get, search
+- Prices: list, get, search
+- Subscriptions: list, get, search
+- Invoices: list, get, search
+- Payment Intents: list, get, search
+- Charges: list, get, search
+- Balance, Balance Transactions
+- Payouts, Refunds, Disputes
+- Payment Methods, Payment Links
+- Checkout Sessions, Setup Intents
+- Events, Coupons, Credit Notes
+- Connected Accounts, Transfers
+- Analytics helpers: `GET /helpers/analytics`, `GET /helpers/revenue`
+
+**Write (requires `STRIPE_ALLOW_WRITES=true`):**
+- Create/update customers, products, prices, subscriptions
+- Create payment intents, invoices, refunds, payouts
+- Finalize/pay/void invoices
+- Create checkout sessions, payment links
+- Attach/detach payment methods
+- And more
+
+## Notes
+
+- Responses are cached to disk; each response includes `{ file, type, count, sizeBytes, preview }`
+- Read the `file` path for full JSON data
+- Live vs test mode detected from key prefix — shown in MCP init banner
+
+## Architecture
+
+Built on `edge.libx.js` RouterWrapper + `describeMCP`. FileCache for disk-based result caching. Dual-mode: stdio or HTTP.

@@ -1,5 +1,10 @@
+import type { ObjectCache } from './object-cache.ts';
+
 const BASE_V1 = 'https://api.stripe.com/v1';
 const BASE_V2 = 'https://api.stripe.com/v2';
+const DEFAULT_STRIPE_VERSION = '2025-04-30.basil';
+
+export type RequestOptions = { stripeVersion?: string };
 
 export class StripeApiError extends Error {
   constructor(
@@ -60,6 +65,7 @@ export async function stripeRequest<T>(
   method: string,
   path: string,
   params?: Record<string, unknown>,
+  options?: RequestOptions,
 ): Promise<T> {
   const url = method === 'GET' && params
     ? `${BASE_V1}${path}?${encodeBody(params)}`
@@ -71,6 +77,7 @@ export async function stripeRequest<T>(
     method,
     headers: {
       Authorization: `Bearer ${secretKey}`,
+      'Stripe-Version': options?.stripeVersion ?? DEFAULT_STRIPE_VERSION,
       ...(hasBody ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
     },
     ...(hasBody ? { body: encodeBody(params) } : {}),
@@ -96,13 +103,14 @@ export async function* paginate<T>(
   path: string,
   params: Record<string, unknown> = {},
   maxPages = 10,
+  options?: RequestOptions,
 ): AsyncGenerator<T> {
   let startingAfter: string | undefined;
   let page = 0;
 
   while (page < maxPages) {
     const p = { limit: 100, ...params, ...(startingAfter ? { starting_after: startingAfter } : {}) };
-    const result = await stripeRequest<StripeList<T>>(secretKey, 'GET', path, p);
+    const result = await stripeRequest<StripeList<T>>(secretKey, 'GET', path, p, options);
 
     for (const item of result.data) yield item;
 
@@ -118,13 +126,14 @@ export async function* paginateSearch<T>(
   path: string,
   params: Record<string, unknown> = {},
   maxPages = 10,
+  options?: RequestOptions,
 ): AsyncGenerator<T> {
   let nextPage: string | undefined;
   let page = 0;
 
   while (page < maxPages) {
     const p = { limit: 100, ...params, ...(nextPage ? { page: nextPage } : {}) };
-    const result = await stripeRequest<StripeSearchResult<T>>(secretKey, 'GET', path, p);
+    const result = await stripeRequest<StripeSearchResult<T>>(secretKey, 'GET', path, p, options);
 
     for (const item of result.data) yield item;
 
@@ -219,4 +228,24 @@ export async function aggregateRevenue(
     products: byProduct,
     total: { count: totalCount, revenue: totalRevenue, aov: totalCount > 0 ? round2(totalRevenue / totalCount) : 0 },
   };
+}
+
+/** GET a single Stripe object with finality-aware caching. */
+export async function cachedGet<T extends Record<string, unknown>>(
+  secretKey: string,
+  path: string,
+  params: Record<string, unknown> | undefined,
+  cache: ObjectCache,
+  options?: RequestOptions,
+): Promise<T> {
+  const match = path.match(/^\/([^/]+)\/([^/]+)$/);
+  if (match) {
+    const [, type, id] = match;
+    const cached = cache.get<T>(type, id);
+    if (cached) return cached;
+    const data = await stripeRequest<T>(secretKey, 'GET', path, params, options);
+    cache.set(type, id, data);
+    return data;
+  }
+  return stripeRequest<T>(secretKey, 'GET', path, params, options);
 }
