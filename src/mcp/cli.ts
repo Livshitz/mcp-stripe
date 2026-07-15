@@ -55,7 +55,11 @@ if (process.argv.includes('--stdio')) {
   rw.router.all('/mcp', mcp.httpHandler as any);
   rw.catchNotFound();
 
-  const port = Number(process.env.PORT) || 3851;
+  // Precedence: explicit --port flag > PORT env > default.
+  const portIdx = process.argv.indexOf('--port');
+  const portArg = portIdx !== -1 ? process.argv[portIdx + 1] : undefined;
+  if (portIdx !== -1 && !/^\d+$/.test(portArg ?? '')) throw new Error('--port requires a numeric value');
+  const port = portArg ? Number(portArg) : Number(process.env.PORT) || 3851;
   const server = createServer(rw.createServerAdapter());
   server.listen(port, () => {
     console.log(`[mcp-stripe] ${modeLabel} — ${writeLabel}`);
