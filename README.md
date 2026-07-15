@@ -23,10 +23,11 @@ Wire the server into an MCP host (Claude Code, Cursor, …) by adding it to your
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `STRIPE_SECRET_KEY` | Yes | Stripe secret key (`sk_test_...` or `sk_live_...`) |
+| `STRIPE_SECRET_KEY` | Yes | Stripe secret (`sk_test_...`/`sk_live_...`) or restricted (`rk_test_...`/`rk_live_...`) key. Any other prefix is rejected at startup |
 | `STRIPE_ALLOW_WRITES` | No | Set `true` to enable mutations (default: read-only) |
 | `STRIPE_API_VERSION` | No | API version override |
 | `MCP_CACHE_DIR` | No | Cache directory (default: `.mcp-stripe/cache`) |
+| `PORT` | No | HTTP port (default: `3851`). The `--port` flag takes precedence |
 
 ## Tools
 

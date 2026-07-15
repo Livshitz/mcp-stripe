@@ -1,7 +1,8 @@
 # mcp-stripe Workflow
 
 ## Auth
-Set `STRIPE_SECRET_KEY` env var. Key prefix determines mode: `sk_test_` = sandbox, `sk_live_` = live.
+Set `STRIPE_SECRET_KEY` env var. Accepts secret (`sk_`) and restricted (`rk_`) keys; the prefix determines mode:
+`sk_test_`/`rk_test_` = sandbox, `sk_live_`/`rk_live_` = live. Any other prefix is rejected at startup.
 Set `STRIPE_ALLOW_WRITES=true` to enable mutations (create, update, delete).
 
 ## Response Caching

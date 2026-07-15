@@ -56,10 +56,16 @@ if (process.argv.includes('--stdio')) {
   rw.catchNotFound();
 
   // Precedence: explicit --port flag > PORT env > default.
+  // Range must be validated: the runtime clamps out-of-range ports (--port 99999 binds 65535),
+  // which would serve on a port other than the one printed below.
+  const parsePort = (value: string | undefined, source: string): number => {
+    const n = value !== undefined && /^\d+$/.test(value) ? Number(value) : NaN;
+    if (!(n >= 1 && n <= 65535)) throw new Error(`${source} must be a port number between 1 and 65535`);
+    return n;
+  };
   const portIdx = process.argv.indexOf('--port');
-  const portArg = portIdx !== -1 ? process.argv[portIdx + 1] : undefined;
-  if (portIdx !== -1 && !/^\d+$/.test(portArg ?? '')) throw new Error('--port requires a numeric value');
-  const port = portArg ? Number(portArg) : Number(process.env.PORT) || 3851;
+  const envPort = process.env.PORT?.trim();
+  const port = portIdx !== -1 ? parsePort(process.argv[portIdx + 1], '--port') : envPort ? parsePort(envPort, 'PORT') : 3851;
   const server = createServer(rw.createServerAdapter());
   server.listen(port, () => {
     console.log(`[mcp-stripe] ${modeLabel} — ${writeLabel}`);
