@@ -34,6 +34,22 @@ function expandParams(raw: string): Record<string, string> {
   return out;
 }
 
+/** Unix seconds, or a date/time string (YYYY-MM-DD = 00:00 UTC). Stripe filters take unix seconds only. */
+export function toUnix(v: string): number {
+  if (/^\d+$/.test(v)) return Number(v);
+  const t = Date.parse(v);
+  if (Number.isNaN(t)) throw Object.assign(new Error(`bad date '${v}': use unix seconds or YYYY-MM-DD`), { status: 400 });
+  return Math.floor(t / 1000);
+}
+
+/** Search query with the optional date range folded in (Stripe search has no created[...] params, only query clauses). */
+export function searchQuery(query: string, created?: string, createdLte?: string): string {
+  const parts = [query];
+  if (created) parts.push(`created>=${toUnix(created)}`);
+  if (createdLte) parts.push(`created<=${toUnix(createdLte)}`);
+  return parts.join(' AND ');
+}
+
 function listParams(req: IRequest): Record<string, unknown> {
   const p: Record<string, unknown> = {};
   const limit = q(req.query.limit);
@@ -41,9 +57,9 @@ function listParams(req: IRequest): Record<string, unknown> {
   const startingAfter = q(req.query.starting_after);
   if (startingAfter) p.starting_after = startingAfter;
   const created = q(req.query.created);
-  if (created) p['created[gte]'] = created;
+  if (created) p['created[gte]'] = toUnix(created);
   const createdLte = q(req.query.created_lte);
-  if (createdLte) p['created[lte]'] = createdLte;
+  if (createdLte) p['created[lte]'] = toUnix(createdLte);
   const status = q(req.query.status);
   if (status) p.status = status;
   const customer = q(req.query.customer);
@@ -56,6 +72,18 @@ function listParams(req: IRequest): Record<string, unknown> {
   if (expand) Object.assign(p, expandParams(expand));
   return p;
 }
+
+const DATE = 'unix seconds or YYYY-MM-DD (UTC)';
+const SEARCH_PARAMS = {
+  query: { description: 'Stripe search query (required), e.g. status:"trialing"' },
+  created: { description: `Only results created at/after this (${DATE})` }, created_lte: { description: `Only results created at/before this (${DATE})` },
+  limit: { description: 'Results per page, max 100' }, page: { description: 'next_page cursor from a previous result' },
+  all: { description: 'true = follow every page (past 100), up to max_pages' }, max_pages: { description: 'Page cap with all=true (default 50 = 5,000 results)' },
+};
+const LIST_DATE_PARAMS = {
+  created: { description: `Created at/after (${DATE})` }, created_lte: { description: `Created at/before (${DATE})` },
+  starting_after: { description: 'Object id cursor for the next page' }, max_pages: { description: 'Page cap with all=true (default 50)' },
+};
 
 export function registerRoutes(rw: RouterWrapper, cfg: Config, cache: FileCache) {
   const key = cfg.secretKey;
@@ -77,15 +105,17 @@ export function registerRoutes(rw: RouterWrapper, cfg: Config, cache: FileCache)
   };
 
   const search = async (path: string, tool: string, label: string, req: IRequest) => {
-    const query = q(req.query.query);
-    if (!query) throw Object.assign(new Error('query parameter is required'), { status: 400 });
+    const raw = q(req.query.query);
+    if (!raw) throw Object.assign(new Error('query parameter is required'), { status: 400 });
+    const query = searchQuery(raw, q(req.query.created), q(req.query.created_lte));
     const all = q(req.query.all) === 'true';
     const maxPages = Number(q(req.query.max_pages)) || 50;
     if (all) {
       const data = await collect(paginateSearch<Rec>(key, path, { query }, maxPages));
       return cache.write(tool, label, data);
     }
-    return cache.write(tool, label, await stripeRequest<Rec>(key, 'GET', path, { query, limit: q(req.query.limit) || 100 }));
+    const page = q(req.query.page);
+    return cache.write(tool, label, await stripeRequest<Rec>(key, 'GET', path, { query, limit: q(req.query.limit) || 100, ...(page ? { page } : {}) }));
   };
 
   const write = (tool: string, label: string, method: string, path: string | ((req: IRequest) => string), bodyFromReq = true) =>
@@ -306,7 +336,7 @@ export function registerRoutes(rw: RouterWrapper, cfg: Config, cache: FileCache)
   });
   rw.describeMCP('/customers/search', 'GET', {
     description: 'Search customers using Stripe query syntax. Example: email:"user@example.com" or metadata["key"]:"value".',
-    params: { query: { description: 'Stripe search query (required)' }, limit: { description: 'Max results' }, all: { description: 'Auto-paginate' } },
+    params: SEARCH_PARAMS,
     annotations: { readOnlyHint: true },
   });
   rw.describeMCP('/customers/:id', 'GET', {
@@ -319,25 +349,25 @@ export function registerRoutes(rw: RouterWrapper, cfg: Config, cache: FileCache)
   rw.describeMCP('/customers/:id', 'DELETE', { description: 'Delete a customer permanently.', annotations: { destructiveHint: true } });
 
   rw.describeMCP('/products', 'GET', { description: 'List products.', params: { limit: { description: 'Max results' }, all: { description: 'Auto-paginate' } }, annotations: { readOnlyHint: true } });
-  rw.describeMCP('/products/search', 'GET', { description: 'Search products. Example: name~"premium".', params: { query: { description: 'Search query (required)' } }, annotations: { readOnlyHint: true } });
+  rw.describeMCP('/products/search', 'GET', { description: 'Search products. Example: name~"premium".', params: SEARCH_PARAMS, annotations: { readOnlyHint: true } });
   rw.describeMCP('/products/:id', 'GET', { description: 'Retrieve a product.', annotations: { readOnlyHint: true } });
   rw.describeMCP('/products', 'POST', { description: 'Create a product. Body: { name, description, metadata }' });
   rw.describeMCP('/products/:id', 'POST', { description: 'Update a product.' });
 
   rw.describeMCP('/prices', 'GET', { description: 'List prices.', params: { limit: { description: 'Max results' }, all: { description: 'Auto-paginate' } }, annotations: { readOnlyHint: true } });
-  rw.describeMCP('/prices/search', 'GET', { description: 'Search prices. Example: product:"prod_xxx".', params: { query: { description: 'Search query (required)' } }, annotations: { readOnlyHint: true } });
+  rw.describeMCP('/prices/search', 'GET', { description: 'Search prices. Example: product:"prod_xxx".', params: SEARCH_PARAMS, annotations: { readOnlyHint: true } });
   rw.describeMCP('/prices/:id', 'GET', { description: 'Retrieve a price.', annotations: { readOnlyHint: true } });
   rw.describeMCP('/prices', 'POST', { description: 'Create a price. Body: { product, unit_amount, currency, recurring: { interval } }' });
 
-  rw.describeMCP('/subscriptions', 'GET', { description: 'List subscriptions.', params: { limit: { description: 'Max results' }, all: { description: 'Auto-paginate' }, created: { description: 'Filter by timestamp' } }, annotations: { readOnlyHint: true } });
-  rw.describeMCP('/subscriptions/search', 'GET', { description: 'Search subscriptions. Example: status:"active".', params: { query: { description: 'Search query (required)' } }, annotations: { readOnlyHint: true } });
+  rw.describeMCP('/subscriptions', 'GET', { description: 'List subscriptions.', params: { limit: { description: 'Max results' }, all: { description: 'Auto-paginate' }, ...LIST_DATE_PARAMS }, annotations: { readOnlyHint: true } });
+  rw.describeMCP('/subscriptions/search', 'GET', { description: 'Search subscriptions. Example: status:"active".', params: SEARCH_PARAMS, annotations: { readOnlyHint: true } });
   rw.describeMCP('/subscriptions/:id', 'GET', { description: 'Retrieve a subscription.', annotations: { readOnlyHint: true } });
   rw.describeMCP('/subscriptions', 'POST', { description: 'Create a subscription. Body: { customer, items: [{ price }] }' });
   rw.describeMCP('/subscriptions/:id', 'POST', { description: 'Update a subscription (change plan, quantity, etc).' });
   rw.describeMCP('/subscriptions/:id', 'DELETE', { description: 'Cancel a subscription.', annotations: { destructiveHint: true } });
 
-  rw.describeMCP('/invoices', 'GET', { description: 'List invoices. Supports status, customer, subscription, created/created_lte filters, expand, and all=true for auto-pagination.', params: { limit: { description: 'Max results per page (1-100)' }, status: { description: 'Filter by status: draft, open, paid, uncollectible, void' }, customer: { description: 'Filter by customer ID' }, subscription: { description: 'Filter by subscription ID' }, created: { description: 'Only invoices created after this Unix timestamp' }, created_lte: { description: 'Only invoices created before this Unix timestamp' }, expand: { description: 'Comma-separated fields to expand (e.g. data.lines.data.price.product)' }, all: { description: 'Set true to auto-paginate all results' }, max_pages: { description: 'Max pages when all=true (default 50)' } }, annotations: { readOnlyHint: true } });
-  rw.describeMCP('/invoices/search', 'GET', { description: 'Search invoices. Example: customer:"cus_xxx".', params: { query: { description: 'Search query (required)' } }, annotations: { readOnlyHint: true } });
+  rw.describeMCP('/invoices', 'GET', { description: 'List invoices. Supports status, customer, subscription, created/created_lte filters, expand, and all=true for auto-pagination.', params: { limit: { description: 'Max results per page (1-100)' }, status: { description: 'Filter by status: draft, open, paid, uncollectible, void' }, customer: { description: 'Filter by customer ID' }, subscription: { description: 'Filter by subscription ID' }, created: { description: `Only invoices created at/after this (${DATE})` }, created_lte: { description: `Only invoices created at/before this (${DATE})` }, expand: { description: 'Comma-separated fields to expand (e.g. data.lines.data.price.product)' }, all: { description: 'Set true to auto-paginate all results' }, max_pages: { description: 'Max pages when all=true (default 50)' } }, annotations: { readOnlyHint: true } });
+  rw.describeMCP('/invoices/search', 'GET', { description: 'Search invoices. Example: customer:"cus_xxx".', params: SEARCH_PARAMS, annotations: { readOnlyHint: true } });
   rw.describeMCP('/invoices/:id', 'GET', { description: 'Retrieve an invoice.', annotations: { readOnlyHint: true } });
   rw.describeMCP('/invoices', 'POST', { description: 'Create a draft invoice. Body: { customer, collection_method }' });
   rw.describeMCP('/invoices/:id/finalize', 'POST', { description: 'Finalize a draft invoice.' });
@@ -348,14 +378,14 @@ export function registerRoutes(rw: RouterWrapper, cfg: Config, cache: FileCache)
   rw.describeMCP('/invoiceitems', 'POST', { description: 'Create an invoice item. Body: { customer, amount, currency, description }' });
 
   rw.describeMCP('/payment_intents', 'GET', { description: 'List payment intents.', params: { limit: { description: 'Max results' }, all: { description: 'Auto-paginate' } }, annotations: { readOnlyHint: true } });
-  rw.describeMCP('/payment_intents/search', 'GET', { description: 'Search payment intents. Example: status:"succeeded".', params: { query: { description: 'Search query (required)' } }, annotations: { readOnlyHint: true } });
+  rw.describeMCP('/payment_intents/search', 'GET', { description: 'Search payment intents. Example: status:"succeeded".', params: SEARCH_PARAMS, annotations: { readOnlyHint: true } });
   rw.describeMCP('/payment_intents/:id', 'GET', { description: 'Retrieve a payment intent.', annotations: { readOnlyHint: true } });
   rw.describeMCP('/payment_intents', 'POST', { description: 'Create a payment intent. Body: { amount, currency, customer, payment_method }' });
   rw.describeMCP('/payment_intents/:id/capture', 'POST', { description: 'Capture an authorized payment intent.' });
   rw.describeMCP('/payment_intents/:id/cancel', 'POST', { description: 'Cancel a payment intent.', annotations: { destructiveHint: true } });
 
-  rw.describeMCP('/charges', 'GET', { description: 'List charges (reconciliation/history).', params: { limit: { description: 'Max results' }, all: { description: 'Auto-paginate' }, created: { description: 'Filter by timestamp' } }, annotations: { readOnlyHint: true } });
-  rw.describeMCP('/charges/search', 'GET', { description: 'Search charges. Example: customer:"cus_xxx".', params: { query: { description: 'Search query (required)' } }, annotations: { readOnlyHint: true } });
+  rw.describeMCP('/charges', 'GET', { description: 'List charges (reconciliation/history).', params: { limit: { description: 'Max results' }, all: { description: 'Auto-paginate' }, ...LIST_DATE_PARAMS }, annotations: { readOnlyHint: true } });
+  rw.describeMCP('/charges/search', 'GET', { description: 'Search charges. Example: customer:"cus_xxx".', params: SEARCH_PARAMS, annotations: { readOnlyHint: true } });
   rw.describeMCP('/charges/:id', 'GET', { description: 'Retrieve a charge.', annotations: { readOnlyHint: true } });
 
   rw.describeMCP('/refunds', 'GET', { description: 'List refunds.', annotations: { readOnlyHint: true } });
@@ -364,10 +394,10 @@ export function registerRoutes(rw: RouterWrapper, cfg: Config, cache: FileCache)
 
   // Tier 2
   rw.describeMCP('/balance', 'GET', { description: 'Retrieve current account balance (available, pending, connect_reserved).', annotations: { readOnlyHint: true } });
-  rw.describeMCP('/balance_transactions', 'GET', { description: 'List balance transactions — the core financial ledger (charges, refunds, fees, payouts).', params: { limit: { description: 'Max results' }, all: { description: 'Auto-paginate' }, created: { description: 'Filter by timestamp' }, expand: { description: 'Fields to expand (e.g. data.source)' } }, annotations: { readOnlyHint: true } });
+  rw.describeMCP('/balance_transactions', 'GET', { description: 'List balance transactions — the core financial ledger (charges, refunds, fees, payouts).', params: { limit: { description: 'Max results' }, all: { description: 'Auto-paginate' }, ...LIST_DATE_PARAMS, expand: { description: 'Fields to expand (e.g. data.source)' } }, annotations: { readOnlyHint: true } });
   rw.describeMCP('/balance_transactions/:id', 'GET', { description: 'Retrieve a balance transaction.', annotations: { readOnlyHint: true } });
 
-  rw.describeMCP('/payouts', 'GET', { description: 'List payouts (bank transfers).', params: { limit: { description: 'Max results' }, all: { description: 'Auto-paginate' }, created: { description: 'Filter by timestamp' } }, annotations: { readOnlyHint: true } });
+  rw.describeMCP('/payouts', 'GET', { description: 'List payouts (bank transfers).', params: { limit: { description: 'Max results' }, all: { description: 'Auto-paginate' }, ...LIST_DATE_PARAMS }, annotations: { readOnlyHint: true } });
   rw.describeMCP('/payouts/:id', 'GET', { description: 'Retrieve a payout.', annotations: { readOnlyHint: true } });
   rw.describeMCP('/payouts', 'POST', { description: 'Create a payout. Body: { amount, currency, destination }' });
 
@@ -400,7 +430,7 @@ export function registerRoutes(rw: RouterWrapper, cfg: Config, cache: FileCache)
 
   rw.describeMCP('/billing_portal/sessions', 'POST', { description: 'Create billing portal session (customer self-service URL). Body: { customer, return_url }' });
 
-  rw.describeMCP('/events', 'GET', { description: 'List events (webhook log / audit trail).', params: { limit: { description: 'Max results' }, all: { description: 'Auto-paginate' }, created: { description: 'Filter by timestamp' } }, annotations: { readOnlyHint: true } });
+  rw.describeMCP('/events', 'GET', { description: 'List events (webhook log / audit trail).', params: { limit: { description: 'Max results' }, all: { description: 'Auto-paginate' }, ...LIST_DATE_PARAMS }, annotations: { readOnlyHint: true } });
   rw.describeMCP('/events/:id', 'GET', { description: 'Retrieve an event.', annotations: { readOnlyHint: true } });
 
   rw.describeMCP('/setup_intents', 'GET', { description: 'List setup intents (save card without charging).', annotations: { readOnlyHint: true } });
